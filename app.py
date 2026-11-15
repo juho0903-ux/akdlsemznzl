@@ -471,6 +471,7 @@ def google_book():
     return gspread.authorize(credentials).open_by_key(st.secrets["spreadsheet_id"])
 
 
+@st.cache_resource(ttl=600, show_spinner=False)
 def get_sheet():
     book = google_book()
     try:
@@ -517,18 +518,29 @@ def get_auth_sheet():
         raise RuntimeError("학생인증 시트를 찾을 수 없습니다.") from exc
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_auth_rows():
+    """한 반의 인증표를 짧게 캐시해 다수 학생의 동시 접속 시 API 호출을 줄입니다.
+
+    원본은 선생님 전용 시트에 그대로 보관되며, 학생 화면에는 코드가 표시되지 않습니다.
+    """
+    return get_auth_sheet().get_all_values()
+
+
 def auth_record(number):
-    """A: 번호, B: 이름, C: 개인 코드. 단 한 번도 쓰기 API를 호출하지 않습니다."""
-    sheet = get_auth_sheet()
-    row = sheet.row_values(number + 1)
-    if len(row) < 3:
-        raise RuntimeError(f"학생인증 시트의 {number + 1}행 A~C열을 확인해 주세요.")
-    actual_no, actual_name, code = (x.strip() for x in row[:3])
-    if actual_no != str(number) or actual_name != STUDENTS[number - 1]:
-        raise RuntimeError(f"학생인증 {number + 1}행의 번호·이름이 사이트 명단과 다릅니다.")
-    if not code or len(code) < 6:
-        raise RuntimeError(f"학생인증 {number + 1}행 C열 개인 코드를 6자 이상 입력해 주세요.")
-    return code
+    """A열 번호·B열 이름으로 정확히 검색하고, C열 코드를 검증합니다.
+
+    시트의 정렬·필터·행 이동이 있어도 행번호(number + 1)에 의존하지 않습니다.
+    """
+    expected_name = STUDENTS[number - 1]
+    for row in cached_auth_rows()[1:]:
+        padded = (row + ["", "", ""])[:3]
+        student_no, student_name, code = (str(v).strip() for v in padded)
+        if student_no == str(number) and student_name == expected_name:
+            if len(code) < 6:
+                raise RuntimeError(f"학생인증 시트에서 {number}번 개인 코드(C열)를 확인해 주세요.")
+            return code
+    raise RuntimeError(f"학생인증 시트에서 {number}번의 번호·이름이 일치하는 행을 찾지 못했어요.")
 
 
 def signing_secret():
@@ -560,6 +572,7 @@ def authenticated_cookie_number(cookie_value):
     return no if hmac.compare_digest(cookie_value, expected) else None
 
 
+@st.cache_resource(show_spinner=False)
 def login_limits():
     return {"lock": threading.Lock(), "events": {}}
 
@@ -585,12 +598,18 @@ def clear_failed_attempts(number):
         limit["events"].pop(number, None)
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def cached_history_rows():
+    """학생 상담 기록을 서버에서 15초간만 캐시해 동시 조회 API 요청을 억제합니다."""
+    return get_sheet().get_all_values()[1:]
+
+
 def student_history(number):
     """Read-only, authenticated per-student history; every submission is a separate row.
 
     No row is deleted/overwritten. K column is the teacher reply for that specific row.
     """
-    rows = get_sheet().get_all_values()[1:]
+    rows = cached_history_rows()
     history = []
     for row in rows:
         if len(row) < 3 or row[1].strip() != str(number) or row[2].strip() != STUDENTS[number - 1]:
@@ -628,7 +647,18 @@ def save_submission(number, name, selected, message_to_teacher, reason, result):
         safe_cell(message_to_teacher), main, "마음 질문" if extra_type == "question" else "작은 한 걸음", extra,
         safe_cell(reason),
     ]
-    get_sheet().append_row(row, value_input_option="RAW", insert_data_option="INSERT_ROWS")
+    sheet = get_sheet()
+    for attempt in range(3):
+        try:
+            sheet.append_row(row, value_input_option="RAW", insert_data_option="INSERT_ROWS")
+            cached_history_rows.clear()  # 저장 직후 학생 자신의 내역에도 즉시 반영
+            return
+        except gspread.exceptions.APIError as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status != 429 or attempt == 2:
+                raise
+            # 429는 요청 한도 초과로 거절된 경우이므로 짧게 쉬고 재시도합니다.
+            clock.sleep((1.0, 2.2)[attempt] + random.random() * 0.35)
 
 
 
@@ -1875,6 +1905,7 @@ st.markdown("""
 
 st.title("🍪 오늘의 마음쿠키")
 st.caption("🌗 라이트·다크 모드 모두 지원해요. 오른쪽 위 ⋮ → Settings → Theme에서 변경할 수 있어요.")
+st.caption("📱 카카오톡 안에서 열리면 저장·로그인에 문제가 생길 수 있어요. 오른쪽 위 메뉴에서 '다른 브라우저로 열기'를 선택하거나 링크를 Safari/Chrome에 붙여 넣어 주세요.")
 st.write("오늘 내 마음에 가장 가까운 감정을 **1~2개** 골라서 쿠키를 열어 봐요.")
 st.caption("감정에는 정답이 없어요. 오늘의 마음을 있는 그대로 선택해 주세요.")
 
@@ -1929,21 +1960,32 @@ if st.session_state.verified_student != number:
     if login:
         try:
             correct_code = auth_record(number)
-        except Exception as exc:
-            st.error("학생인증 시트의 번호·이름·개인 코드를 확인해 주세요.")
+        except gspread.exceptions.APIError as exc:
+            st.error("인증 정보를 불러오는 데 일시적인 문제가 있어요. 잠시 후 다시 시도해 주세요.")
+            st.caption("선생님 점검 코드: AUTH_" + user_safe_error(exc))
+        except RuntimeError as exc:
+            st.error("학생인증 시트의 번호·이름·개인 코드 설정을 확인해 주세요.")
             st.caption(f"선생님 점검 안내: {str(exc)}")
+        except Exception as exc:
+            st.error("인증 서비스를 연결하지 못했어요. 선생님께 알려 주세요.")
+            st.caption("선생님 점검 코드: AUTH_" + user_safe_error(exc))
         else:
             if hmac.compare_digest(code.strip(), correct_code):
                 clear_failed_attempts(number)
                 st.session_state.verified_student = number
                 if remember:
-                    cookie_controller.set(
-                        AUTH_COOKIE_NAME,
-                        signed_remember_token(number, correct_code),
-                        expires=datetime.now() + timedelta(days=180),
-                        same_site="strict",
-                        secure=True,
-                    )
+                    # 'lax'는 외부 링크에서 일반 브라우저로 처음 이동할 때 strict보다 호환성이 좋습니다.
+                    # 카카오톡 내부 웹뷰는 쿠키 저장 자체가 차단될 수 있으므로 외부 브라우저를 권장합니다.
+                    try:
+                        cookie_controller.set(
+                            AUTH_COOKIE_NAME,
+                            signed_remember_token(number, correct_code),
+                            expires=datetime.now() + timedelta(days=180),
+                            same_site="lax",
+                            secure=True,
+                        )
+                    except Exception:
+                        st.warning("이 브라우저는 자동 로그인 저장을 지원하지 않을 수 있어요. 일반 브라우저로 접속하면 더 안정적이에요.")
                 st.rerun()
             else:
                 note_failed_attempt(number)
@@ -1964,14 +2006,16 @@ if not is_demo:
     with st.expander("📚 나의 마음 기록 · 선생님 답장", expanded=True):
         st.caption("이전에 보낸 마음과 선생님의 답장을 날짜별로 확인할 수 있어요. 기록은 덮어쓰지 않고 차곡차곡 쌓여요.")
         if st.button("🔄 기록과 답장 새로고침", key="refresh_history"):
+            cached_history_rows.clear()
             st.rerun()
         history_error = False
         try:
             history = student_history(number)
-        except Exception:
+        except Exception as exc:
             history_error = True
             history = []
             st.warning("기록을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
+            st.caption("선생님 점검 코드: HISTORY_" + user_safe_error(exc))
         if history:
             pending_count = sum(not entry["reply"].strip() for entry in history)
             completed_count = len(history) - pending_count
@@ -2098,8 +2142,16 @@ if not st.session_state.recorded:
             try:
                 save_submission(number, name, list(st.session_state.selected), st.session_state.teacher_note, st.session_state.emotion_reason, result)
                 saved_ok = True
-            except Exception:
-                st.error("지금은 기록을 저장하지 못했어요. 쿠키를 다시 눌러 주세요. 계속 안 되면 선생님께 알려 주세요.")
+            except Exception as exc:
+                st.error("지금은 기록을 저장하지 못했어요. 입력한 감정과 글은 화면에 남아 있어요.")
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status == 429:
+                    st.warning("동시에 많은 학생이 접속해 구글 시트 요청 한도에 걸린 것으로 보입니다. 잠시 후 다시 눌러 주세요.")
+                elif status in (500, 502, 503, 504):
+                    st.warning("Google Sheets 서버가 일시적으로 응답하지 않았어요. 중복 기록 방지를 위해 시트에 먼저 저장되었는지 확인한 뒤 재시도해 주세요.")
+                else:
+                    st.warning("계속 안 되면 화면의 점검 코드를 선생님께 알려 주세요.")
+                st.caption("선생님 점검 코드: SAVE_" + user_safe_error(exc))
         if saved_ok:
             st.session_state.recorded = True
             st.session_state.result = result

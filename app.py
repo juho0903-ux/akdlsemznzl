@@ -8,9 +8,13 @@ import json
 from pathlib import Path
 import random
 import time
+import logging
+import uuid
 from zoneinfo import ZoneInfo
 
 import gspread
+from gspread.exceptions import APIError, SpreadsheetNotFound
+from google.auth.exceptions import GoogleAuthError
 from google.oauth2.service_account import Credentials
 import streamlit as st
 
@@ -159,11 +163,19 @@ def get_sheet():
         sheet = book.worksheet("마음기록")
     except gspread.WorksheetNotFound:
         sheet = book.add_worksheet(title="마음기록", rows=1500, cols=len(HEADERS))
-    if sheet.row_values(1) != HEADERS:
-        if sheet.row_values(1):
-            raise RuntimeError("'마음기록' 시트의 첫 줄 제목이 예상과 다릅니다. 데이터를 덮어쓰지 않기 위해 기록을 중단했습니다.")
-        sheet.update("A1:I1", [HEADERS])
+    # 기존 데이터의 제목을 함부로 덮어쓰지 않습니다.
+    # 제목 셀의 공백이나 과거 버전의 열 제목 때문에 제출 전체가 막히지 않도록
+    # 기존에 기록이 있으면 그대로 이어서 기록합니다.
+    existing_headers = sheet.row_values(1)
+    if not existing_headers:
+        sheet.update(range_name="A1:I1", values=[HEADERS])
         sheet.freeze(rows=1)
+    elif existing_headers != HEADERS:
+        logging.warning("마음쿠키: 시트 헤더가 현재 버전과 다릅니다. 기존 내용을 유지하고 추가 기록합니다.")
+        if len(existing_headers) < len(HEADERS):
+            # 기존 헤더 오른쪽에 없는 컬럼 제목만 추가합니다.
+            start = len(existing_headers) + 1
+            sheet.update(range_name=f"{gspread.utils.rowcol_to_a1(1,start)}:I1", values=[HEADERS[len(existing_headers):]])
     return sheet
 
 
@@ -299,8 +311,27 @@ if not st.session_state.recorded:
         # 먼저 기록 성공을 확인합니다. 실패하면 애니메이션이나 완료 메시지를 보이지 않습니다.
         try:
             save_submission(number, name, list(st.session_state.selected), st.session_state.teacher_note, result)
-        except Exception:
-            st.error("지금은 기록을 저장하지 못했어요. 쿠키를 다시 눌러 주세요. 계속 안 되면 선생님께 알려 주세요.")
+        except Exception as exc:
+            # 구글 API의 실제 오류를 서버 로그에 남겨 원인을 확인할 수 있게 합니다.
+            # 학생 화면에는 비밀키, 스프레드시트 ID 등 인증 정보를 노출하지 않습니다.
+            error_id = uuid.uuid4().hex[:8].upper()
+            logging.exception("마음쿠키 저장 실패 [%s]", error_id)
+            if isinstance(exc, APIError):
+                code = getattr(getattr(exc, "response", None), "status_code", None)
+                if code == 429:
+                    reason = "구글의 요청 한도에 잠시 걸렸습니다. 조금 뒤 다시 제출해 주세요."
+                elif code in (401, 403):
+                    reason = "구글 시트 접근 권한을 확인해야 합니다."
+                elif code == 404:
+                    reason = "연결된 구글 스프레드시트를 찾을 수 없습니다."
+                else:
+                    reason = "구글 스프레드시트 저장 과정에서 문제가 발생했습니다."
+            elif isinstance(exc, (GoogleAuthError, SpreadsheetNotFound)):
+                reason = "구글 계정 연결 또는 시트 공유 설정을 확인해야 합니다."
+            else:
+                reason = "기록 저장 중 문제가 발생했습니다."
+            st.error(f"오늘의 마음을 저장하지 못했어요. {reason} 선생님께 오류 번호 {error_id}를 알려 주세요.")
+            st.caption("저장 성공을 확인하지 못했으니, 먼저 선생님께 기록 여부를 확인해 주세요. 중복 제출을 피하기 위해 바로 여러 번 누르지 않는 것이 좋아요.")
         else:
             st.session_state.recorded = True
             st.session_state.result = result
